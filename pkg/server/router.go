@@ -72,7 +72,7 @@ func (r *Router) Routes(h router.Handlers) http.Handler {
 	// authHandler Middleware will ensure auth is needed for all endpoints
 	protected := m.PathPrefix("/").Subrouter()
 	protected.Use(authHandler.Middleware)
-	protected.Path("/").HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+	m.Path("/").HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		http.Redirect(rw, req, "/dashboard/", http.StatusFound)
 	})
 
@@ -104,7 +104,7 @@ func (r *Router) Routes(h router.Handlers) http.Handler {
 	// --- END of preposition routes ---
 
 	// adds collection action support
-	m.Path("/v1/{type}").Queries("action", "{action}").Handler(h.K8sResource)
+	protected.Path("/v1/{type}").Queries("action", "{action}").Handler(h.K8sResource)
 
 	// aggregation at /v1/harvester/
 	// By default vars are split by slashes. Use a custom matcher to generate the name var.
@@ -127,10 +127,10 @@ func (r *Router) Routes(h router.Handlers) http.Handler {
 	protected.Path("/v1/harvester/{type}/{namespace}/{name}/{link}").Handler(h.K8sResource)
 
 	vueUI := ui.Vue
-	protected.Handle("/dashboard/", vueUI.IndexFile())
-	protected.PathPrefix("/dashboard/").Handler(vueUI.IndexFileOnNotFound())
+	m.Handle("/dashboard/", vueUI.IndexFile())
+	m.PathPrefix("/dashboard/").Handler(vueUI.IndexFileOnNotFound())
 
-	m.NotFoundHandler = router.Routes(h)
+	m.NotFoundHandler = authHandler.Middleware(router.Routes(h))
 
 	return m
 }
