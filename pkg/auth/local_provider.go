@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"time"
 
@@ -47,6 +48,7 @@ type LocalAuthProvider struct {
 	TokenCache  rancherv3.TokenCache
 	TokenClient rancherv3.TokenClient
 	UserCache   rancherv3.UserCache
+	UserClient  rancherv3.UserClient
 }
 
 func newLocalProvider(ctx context.Context, scaled *config.Management) *LocalAuthProvider {
@@ -56,6 +58,7 @@ func newLocalProvider(ctx context.Context, scaled *config.Management) *LocalAuth
 		TokenCache:  scaled.RancherManagementFactory.Management().V3().Token().Cache(),
 		TokenClient: scaled.RancherManagementFactory.Management().V3().Token(),
 		UserCache:   scaled.RancherManagementFactory.Management().V3().User().Cache(),
+		UserClient:  scaled.RancherManagementFactory.Management().V3().User(),
 	}
 }
 
@@ -156,6 +159,12 @@ func (l *LocalAuthProvider) Login(w http.ResponseWriter, r *http.Request) {
 	}
 	logrus.Debugf("User %s authenticated and logged in successfully", userObj.Name)
 	http.SetCookie(w, tokenCookie)
+	// fetch user ID associated with token and assign it in header
+	extractedUserID := r.Header.Get("X-User-ID")
+	if extractedUserID != tokenObj.UserID {
+		logrus.Warn("user ID mismatch, updating header to token user")
+		w.Header().Set("X-User-ID", tokenObj.UserID)
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -198,8 +207,115 @@ func (l *LocalAuthProvider) Logout(w http.ResponseWriter, r *http.Request) {
 }
 
 // Update password allows users to update their local password
-func (l *LocalAuthProvider) UpdatePassword(w http.ResponseWriter, r *http.Request) {
+func (l *LocalAuthProvider) HandleUpdatePassword(w http.ResponseWriter, r *http.Request) {
+	userName := r.Header.Get("X-User-ID")
+	if userName == "" {
+		util.ReturnAPIError(w, apierror.NewAPIError(validation.InvalidReference, "no user name provided"))
+		return
+	}
+	newPassword := r.FormValue("newPassword")
+	password := r.FormValue("password")
 
+	if password == "" || newPassword == "" {
+		util.ReturnAPIError(w, apierror.NewAPIError(validation.InvalidReference, "missing password"))
+		return
+	}
+
+	if password == newPassword {
+		util.ReturnAPIError(w, apierror.NewAPIError(validation.InvalidReference, "new password same as old"))
+		return
+	}
+
+	if len(newPassword) < util.MinPasswordLength {
+		util.ReturnAPIError(w, apierror.NewAPIError(validation.InvalidReference, "password too short"))
+		return
+	}
+
+	// verify user object
+	userObj, err := l.UserCache.Get(userName)
+	if err != nil {
+		logrus.Errorf("update password: error looking up user: %v", err)
+		util.ReturnAPIError(w, apierror.NewAPIError(validation.ServerError, ""))
+		return
+	}
+	err = l.VerifyAndUpdatePassword(userName, password, newPassword)
+	if err != nil {
+		logrus.Errorf("error during verify and update of password for user %s: %v", userName, err)
+		util.ReturnAPIError(w, apierror.NewAPIError(validation.InvalidState, ""))
+		return
+	}
+
+	// check if user obj needs an update
+	userObjCopy := userObj.DeepCopy()
+	if userObj.MustChangePassword {
+		userObj.MustChangePassword = false
+	}
+
+	if !reflect.DeepEqual(userObj, userObjCopy) {
+		// update user object
+		if _, err := l.UserClient.Update(userObj); err != nil {
+			logrus.Errorf("error updating user %s: %v", userName, err)
+			util.ReturnAPIError(w, apierror.NewAPIError(validation.ServerError, ""))
+			return
+		}
+	}
+
+	w.WriteHeader(http.StatusOK)
+}
+
+// Verify password allows users to verify their local password
+func (l *LocalAuthProvider) HandleSetPassword(w http.ResponseWriter, r *http.Request) {
+	userName := r.Header.Get("X-User-ID")
+	if userName == "" {
+		util.ReturnAPIError(w, apierror.NewAPIError(validation.InvalidReference, "no user name provided"))
+		return
+	}
+	// check if default admin is locked
+	userObjs, err := l.UserCache.List(labels.Set{util.BootstrapUserLabelKey: util.BootstrapUserLabelValue}.AsSelector())
+	if err != nil {
+		logrus.Errorf("error listing users from user cache %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	if len(userObjs) == 0 || len(userObjs) > 1 {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	userObj := userObjs[0]
+
+	if userName != userObj.Name {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+
+	password := r.FormValue("password")
+	if password == "" {
+		util.ReturnAPIError(w, apierror.NewAPIError(validation.InvalidReference, "no password provided"))
+		return
+	}
+
+	if len(password) < util.MinPasswordLength {
+		util.ReturnAPIError(w, apierror.NewAPIError(validation.InvalidReference, "password too short"))
+		return
+	}
+
+	if err := l.UpdatePassword(userObj.Name, password); err != nil {
+		util.ReturnAPIError(w, apierror.NewAPIError(validation.ServerError, ""))
+		return
+	}
+
+	userObjCopy := userObj.DeepCopy()
+	userObj.MustChangePassword = false
+	if !reflect.DeepEqual(userObj, userObjCopy) {
+		_, err := l.UserClient.Update(userObj)
+		if err != nil {
+			logrus.Errorf("error updating user %s", userObj.Name)
+			util.ReturnAPIError(w, apierror.NewAPIError(validation.ServerError, ""))
+			return
+		}
+	}
+	w.WriteHeader(http.StatusOK)
 }
 
 func (l *LocalAuthProvider) VerifyToken(w http.ResponseWriter, r *http.Request, next http.Handler) {
@@ -244,13 +360,50 @@ func (l *LocalAuthProvider) VerifyToken(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 
+	// fetch user ID associated with token and assign it in header
+	extractedUserID := r.Header.Get("X-User-ID")
+	if extractedUserID != tokenObj.UserID {
+		logrus.Warn("user ID mismatch, updating header to token user")
+		r.Header.Set("X-User-ID", tokenObj.UserID)
+	}
+
 	next.ServeHTTP(w, r)
+}
+
+// HandleFirstLogin checks if the default admin account is locked, and if so then
+// returns 200 if first login is needed. This is handled by UI to redirect to set password page
+func (l *LocalAuthProvider) HandleFirstLogin(w http.ResponseWriter, r *http.Request) {
+	// check if default admin is locked
+	userObjs, err := l.UserCache.List(labels.Set{util.BootstrapUserLabelKey: util.BootstrapUserLabelValue}.AsSelector())
+	if err != nil {
+		logrus.Errorf("error listing users from user cache %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	if len(userObjs) == 0 || len(userObjs) > 1 {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	for _, user := range userObjs {
+		if user.MustChangePassword {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+	}
+	// user is already unlocked, we do not need to handle first login anymore
+	util.ReturnAPIError(w, apierror.NewAPIError(validation.InvalidAction, "firstlogin no longer valid"))
 }
 
 func (l *LocalAuthProvider) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		l.VerifyToken(w, r, next)
 	})
+}
+
+func (l *LocalAuthProvider) WithAuth(h http.HandlerFunc) http.Handler {
+	return l.Middleware(h)
 }
 
 // LoginHandler sets up the wiring for the various local login handler endpoints
@@ -263,7 +416,10 @@ func LoginHandler(ctx context.Context, scaled *config.Management) *LocalAuthProv
 func (l *LocalAuthProvider) Routes() http.Handler {
 	r := http.NewServeMux()
 	r.HandleFunc("POST /v1-public/login", l.Login)
-	r.HandleFunc("POST /v1-public/logout", l.Logout)
+	r.HandleFunc("GET /v1-public/firstLogin", l.HandleFirstLogin)
+	r.Handle("POST /v1-public/logout", l.WithAuth(l.Logout))
+	r.Handle("POST /v1-public/updatePassword", l.WithAuth(l.HandleUpdatePassword))
+	r.Handle("POST /v1-public/setPassword", l.WithAuth(l.HandleSetPassword))
 	return r
 }
 

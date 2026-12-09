@@ -15,7 +15,11 @@ resources:
 - apiVersion: v1
   kind: Namespace
   metadata:
-    name: cattle-fleet-local-system    
+    name: cattle-fleet-local-system
+- apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: cattle-system
 - apiVersion: helm.cattle.io/v1
   kind: HelmChart
   metadata:

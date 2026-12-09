@@ -114,6 +114,8 @@ func Test_Login(t *testing.T) {
 	assert.NotEmpty(token)
 	assert.NotEmpty(tokenValue)
 
+	// verify X-User-ID is set in header
+	assert.Equal(userName, rr.Result().Header.Get("X-User-ID"))
 	// check token CRD exists
 	tokenObj, err := l.TokenCache.Get(token)
 	assert.NoError(err)
@@ -146,6 +148,7 @@ func clientWrapper(objects []runtime.Object) *LocalAuthProvider {
 	tokenCache := fakeclients.TokenCache(client.ManagementV3().Tokens)
 	userCache := fakeclients.UserCache(client.ManagementV3().Users)
 	credManager := pbkdf2.New(secretCache, secretClient)
+	userClient := fakeclients.UserClient(client.ManagementV3().Users)
 
 	// attempt login to verify http handler and token creation
 	return &LocalAuthProvider{
@@ -154,6 +157,7 @@ func clientWrapper(objects []runtime.Object) *LocalAuthProvider {
 		TokenClient: tokenClient,
 		TokenCache:  tokenCache,
 		UserCache:   userCache,
+		UserClient:  userClient,
 	}
 
 }
